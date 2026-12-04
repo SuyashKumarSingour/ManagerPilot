@@ -1,3 +1,8 @@
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import File, Form, UploadFile
+
 from typing import Literal
 from uuid import UUID
 
@@ -6,9 +11,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from database import engine
-from models import ChatMessage, Conversation, Project
+from models import ChatMessage, Conversation, MessageAttachment, MessageOrder, Project
 
 from sqlalchemy.exc import IntegrityError
+
+
+from fastapi.responses import FileResponse
+
+
 
 
 router = APIRouter(tags=["Conversations"])
@@ -93,6 +103,9 @@ def save_message(conversation_id: UUID, data: MessageCreate):
         )
 
         session.add(message)
+        session.flush()
+
+        session.add(MessageOrder(message_id=message.id))
         session.commit()
         session.refresh(message)
 
@@ -112,11 +125,19 @@ def get_messages(conversation_id: UUID):
 
         statement = (
             select(ChatMessage)
+            .join(MessageOrder, MessageOrder.message_id == ChatMessage.id)
             .where(ChatMessage.conversation_id == conversation.id)
-            .order_by(ChatMessage.created_at, ChatMessage.id)
+            .order_by(MessageOrder.sequence)
         )
-
         messages = session.scalars(statement).all()
+
+        message_ids = [message.id for message in messages]
+
+        attachments = session.scalars(
+            select(MessageAttachment).where(
+                MessageAttachment.message_id.in_(message_ids)
+            )
+        ).all()
 
         return [
             {
@@ -124,6 +145,115 @@ def get_messages(conversation_id: UUID):
                 "role": message.role,
                 "content": message.content,
                 "created_at": message.created_at,
+                "attachments": [
+                    {
+                        "id": attachment.id,
+                        "filename": attachment.original_filename,
+                    }
+                    for attachment in attachments
+                    if attachment.message_id == message.id
+                ],
             }
             for message in messages
         ]
+
+
+@router.post("/api/conversations/{conversation_id}/attachments", status_code=201)
+async def upload_attachment(
+    conversation_id: UUID,
+    file: UploadFile = File(...),
+    content: str = Form(default="", max_length=10000),
+):
+    with Session(engine) as session:
+        conversation = session.get(Conversation, str(conversation_id))
+
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        filename = (file.filename or "").replace("\\", "/").split("/")[-1]
+
+        if not filename.lower().endswith(".txt"):
+            raise HTTPException(status_code=400, detail="Please upload a TXT file.")
+
+        if len(filename) > 255:
+            raise HTTPException(status_code=400, detail="Filename is too long.")
+
+        file_content = await file.read(1_000_001)
+
+        if len(file_content) > 1_000_000:
+            raise HTTPException(status_code=413, detail="File is too large.")
+
+        try:
+            file_content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=400, detail="File must contain UTF-8 text.")
+
+        upload_dir = Path(__file__).resolve().parent.parent / "uploads"
+        upload_dir.mkdir(exist_ok=True)
+
+        storage_key = f"{uuid4()}.txt"
+        file_path = upload_dir / storage_key
+
+        message = ChatMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content=content.strip(),
+        )
+
+        created_file = False
+
+        try:
+            with file_path.open("xb") as saved_file:
+                created_file = True
+                saved_file.write(file_content)
+
+            session.add(message)
+            session.flush()
+            session.add(MessageOrder(message_id=message.id))
+
+            attachment = MessageAttachment(
+                message_id=message.id,
+                original_filename=filename,
+                storage_key=storage_key,
+            )
+            session.add(attachment)
+            session.commit()
+            session.refresh(attachment)
+
+        except Exception:
+            session.rollback()
+            if created_file:
+                file_path.unlink(missing_ok=True)
+            raise
+
+        return {
+            "message_id": message.id,
+            "conversation_id": conversation.id,
+            "content": message.content,
+            "attachment": {
+                "id": attachment.id,
+                "filename": attachment.original_filename,
+            },
+        }        
+
+
+@router.get("/api/attachments/{attachment_id}")
+def download_attachment(attachment_id: UUID):
+    with Session(engine) as session:
+        attachment = session.get(MessageAttachment, str(attachment_id))
+
+        if not attachment:
+            raise HTTPException(status_code=404, detail="Attachment not found.")
+
+        upload_dir = (Path(__file__).resolve().parent.parent / "uploads").resolve()
+        file_path = (upload_dir / attachment.storage_key).resolve()
+
+        if file_path.parent != upload_dir or not file_path.is_file():
+            raise HTTPException(status_code=404, detail="File not found.")
+
+        return FileResponse(
+            path=file_path,
+            filename=attachment.original_filename,
+            media_type="text/plain",
+        )
+
