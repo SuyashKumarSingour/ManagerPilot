@@ -8,6 +8,9 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from database import engine
 
 
+from sqlalchemy import Integer
+
+
 def new_id() -> str:
     return str(uuid4())
 
@@ -78,6 +81,35 @@ class RequirementDocument(Base):
     )
 
 
+class MessageAttachment(Base):
+    __tablename__ = "message_attachments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    message_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("chat_messages.id"),
+        index=True,
+    )
+    original_filename: Mapped[str] = mapped_column(String(255))
+    storage_key: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now()
+    )
+
+
+class MessageOrder(Base):
+    __tablename__ = "message_order"
+
+    sequence: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
+    message_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("chat_messages.id"),
+        unique=True,
+    )
 
 if __name__ == "__main__":
     Base.metadata.create_all(engine)
