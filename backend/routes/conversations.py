@@ -18,7 +18,14 @@ from sqlalchemy.exc import IntegrityError
 
 from fastapi.responses import FileResponse
 
+from groq import APIError
+from groq_service import requirements_chat
 
+from document_service import read_attachment_text
+
+from document_service import read_attachment_text
+from groq import APIError
+from groq_service import requirements_chat
 
 
 router = APIRouter(tags=["Conversations"])
@@ -257,3 +264,131 @@ def download_attachment(attachment_id: UUID):
             media_type="text/plain",
         )
 
+@router.post("/api/conversations/{conversation_id}/chat")
+def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
+    content = data.content.strip()
+
+    if not content:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    # Read the recent conversation history.
+    with Session(engine) as session:
+        conversation = session.get(Conversation, str(conversation_id))
+
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        if conversation.feature != "requirements":
+            raise HTTPException(
+                status_code=400,
+                detail="This endpoint is for requirements conversations.",
+            )
+
+        statement = (
+            select(ChatMessage)
+            .join(MessageOrder, MessageOrder.message_id == ChatMessage.id)
+            .where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.role.in_(["user", "assistant"]),
+            )
+            .order_by(MessageOrder.sequence.desc())
+            .limit(20)
+        )
+
+        recent_messages = list(reversed(session.scalars(statement).all()))
+        message_ids = [message.id for message in recent_messages]
+
+        attachments = session.scalars(
+            select(MessageAttachment).where(
+                MessageAttachment.message_id.in_(message_ids)
+            )
+        ).all()
+
+        history = []
+        document_warnings = []
+        remaining_characters = 24_000
+
+        for message in recent_messages:
+            parts = []
+
+            if message.content:
+                parts.append(message.content)
+
+            for attachment in attachments:
+                if attachment.message_id != message.id:
+                    continue
+
+                if remaining_characters <= 0:
+                    document_warnings.append(
+                        f"{attachment.original_filename} was skipped: "
+                        "the document context limit was reached."
+                    )
+                    parts.append("[An attachment was skipped due to the context limit.]")
+                    continue
+
+                try:
+                    result = read_attachment_text(attachment.storage_key)
+                except (OSError, UnicodeError):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A chat attachment could not be read.",
+                    )
+
+                text = result["text"][:remaining_characters]
+                remaining_characters -= len(text)
+
+                if result["truncated"] or len(text) < len(result["text"]):
+                    document_warnings.append(
+                        f"{attachment.original_filename} was shortened."
+                    )
+                    parts.append("[The following attachment is incomplete.]")
+
+                parts.append(
+                    f"Attachment: {attachment.original_filename}\n{text}"
+                )
+
+            if parts:
+                history.append(
+                    {"role": message.role, "content": "\n\n".join(parts)}
+                )
+
+    history.append({"role": "user", "content": content})
+
+    # Ask Groq for a reply.
+    try:
+        reply = requirements_chat(history)
+    except ValueError:
+        raise HTTPException(
+            status_code=503,
+            detail="Chat service is not configured or returned an empty reply.",
+        )
+    except APIError:
+        raise HTTPException(status_code=502, detail="Could not get a reply from Groq.")
+
+    # Save the user message and assistant reply.
+    with Session(engine) as session:
+        user_message = ChatMessage(
+            conversation_id=str(conversation_id),
+            role="user",
+            content=content,
+        )
+        assistant_message = ChatMessage(
+            conversation_id=str(conversation_id),
+            role="assistant",
+            content=reply,
+        )
+
+        session.add(user_message)
+        session.flush()
+        session.add(MessageOrder(message_id=user_message.id))
+
+        session.add(assistant_message)
+        session.flush()
+        session.add(MessageOrder(message_id=assistant_message.id))
+
+        session.commit()
+
+        return {
+        "reply": reply,
+        "document_warnings": document_warnings,
+    }
