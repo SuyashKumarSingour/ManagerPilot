@@ -28,6 +28,9 @@ from groq import APIError
 from groq_service import requirements_chat
 
 
+from pydantic import ValidationError
+from groq_service import generate_question_lists
+
 router = APIRouter(tags=["Conversations"])
 
 from fastapi import Response
@@ -392,3 +395,81 @@ def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
         "reply": reply,
         "document_warnings": document_warnings,
     }
+
+
+
+
+
+class QuestionGenerationRequest(BaseModel):
+    attachment_id: UUID
+
+
+@router.post("/api/conversations/{conversation_id}/question-lists")
+def create_question_lists(
+    conversation_id: UUID,
+    data: QuestionGenerationRequest,
+):
+    with Session(engine) as session:
+        conversation = session.get(Conversation, str(conversation_id))
+
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        if conversation.feature != "requirements":
+            raise HTTPException(
+                status_code=400,
+                detail="This must be a requirements conversation.",
+            )
+
+        statement = (
+            select(MessageAttachment)
+            .join(ChatMessage, MessageAttachment.message_id == ChatMessage.id)
+            .where(
+                MessageAttachment.id == str(data.attachment_id),
+                ChatMessage.conversation_id == conversation.id,
+            )
+        )
+
+        attachment = session.scalar(statement)
+
+        if not attachment:
+            raise HTTPException(
+                status_code=404,
+                detail="Attachment not found in this conversation.",
+            )
+
+        storage_key = attachment.storage_key
+
+    try:
+        result = read_attachment_text(storage_key)
+    except (OSError, UnicodeError):
+        raise HTTPException(status_code=409, detail="Attachment could not be read.")
+
+    if result["truncated"]:
+        raise HTTPException(
+            status_code=400,
+            detail="The document is too long for this first version.",
+        )
+
+    if not result["text"].strip():
+        raise HTTPException(status_code=400, detail="The document is empty.")
+
+    try:
+        questions = generate_question_lists(result["text"])
+    except ValidationError:
+        raise HTTPException(
+            status_code=502,
+            detail="Groq returned questions in an unexpected format.",
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=503,
+            detail="The question service is not configured or returned no response.",
+        )
+    except APIError:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate questions using Groq.",
+        )
+
+    return questions
