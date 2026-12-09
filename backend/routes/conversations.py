@@ -1,40 +1,59 @@
 from pathlib import Path
-from uuid import uuid4
-
-from fastapi import File, Form, UploadFile
-
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Response,
+    UploadFile,
+)
+from fastapi.responses import FileResponse
+from groq import APIError
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from auth_dependencies import get_current_user
 from database import engine
-from models import ChatMessage, Conversation, MessageAttachment, MessageOrder, Project
-
-from sqlalchemy.exc import IntegrityError
-
-
-from fastapi.responses import FileResponse
-
-from groq import APIError
-from groq_service import requirements_chat
-
 from document_service import read_attachment_text
+from groq_service import generate_question_lists, requirements_chat
+from models import (
+    ChatMessage,
+    Conversation,
+    MessageAttachment,
+    MessageOrder,
+    Project,
+    User,
+)
 
-from document_service import read_attachment_text
-from groq import APIError
-from groq_service import requirements_chat
-
-
-from pydantic import ValidationError
-from groq_service import generate_question_lists
 
 router = APIRouter(tags=["Conversations"])
 
-from fastapi import Response
-from sqlalchemy import select
+
+def get_owned_conversation(
+    session: Session,
+    conversation_id: UUID,
+    user_id: str,
+) -> Conversation:
+    conversation = session.scalar(
+        select(Conversation)
+        .join(Project, Conversation.project_id == Project.id)
+        .where(
+            Conversation.id == str(conversation_id),
+            Project.owner_id == user_id,
+        )
+    )
+
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    return conversation
+
 
 class ConversationCreate(BaseModel):
     feature: Literal["requirements", "planning"]
@@ -45,9 +64,15 @@ def create_conversation(
     project_id: UUID,
     data: ConversationCreate,
     response: Response,
+    current_user: User = Depends(get_current_user),
 ):
     with Session(engine) as session:
-        project = session.get(Project, str(project_id))
+        project = session.scalar(
+            select(Project).where(
+                Project.id == str(project_id),
+                Project.owner_id == current_user.id,
+            )
+        )
 
         if not project:
             raise HTTPException(status_code=404, detail="Project not found.")
@@ -89,22 +114,26 @@ def create_conversation(
             "feature": conversation.feature,
         }
 
+
 class MessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=10000)
 
 
 @router.post("/api/conversations/{conversation_id}/messages", status_code=201)
-def save_message(conversation_id: UUID, data: MessageCreate):
+def save_message(
+    conversation_id: UUID,
+    data: MessageCreate,
+    current_user: User = Depends(get_current_user),
+):
     content = data.content.strip()
 
     if not content:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     with Session(engine) as session:
-        conversation = session.get(Conversation, str(conversation_id))
-
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+        conversation = get_owned_conversation(
+            session, conversation_id, current_user.id
+        )
 
         message = ChatMessage(
             conversation_id=conversation.id,
@@ -114,7 +143,6 @@ def save_message(conversation_id: UUID, data: MessageCreate):
 
         session.add(message)
         session.flush()
-
         session.add(MessageOrder(message_id=message.id))
         session.commit()
         session.refresh(message)
@@ -125,13 +153,17 @@ def save_message(conversation_id: UUID, data: MessageCreate):
             "role": message.role,
             "content": message.content,
         }
-@router.get("/api/conversations/{conversation_id}/messages")
-def get_messages(conversation_id: UUID):
-    with Session(engine) as session:
-        conversation = session.get(Conversation, str(conversation_id))
 
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+@router.get("/api/conversations/{conversation_id}/messages")
+def get_messages(
+    conversation_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
+    with Session(engine) as session:
+        conversation = get_owned_conversation(
+            session, conversation_id, current_user.id
+        )
 
         statement = (
             select(ChatMessage)
@@ -173,12 +205,12 @@ async def upload_attachment(
     conversation_id: UUID,
     file: UploadFile = File(...),
     content: str = Form(default="", max_length=10000),
+    current_user: User = Depends(get_current_user),
 ):
     with Session(engine) as session:
-        conversation = session.get(Conversation, str(conversation_id))
-
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+        conversation = get_owned_conversation(
+            session, conversation_id, current_user.id
+        )
 
         filename = (file.filename or "").replace("\\", "/").split("/")[-1]
 
@@ -244,13 +276,25 @@ async def upload_attachment(
                 "id": attachment.id,
                 "filename": attachment.original_filename,
             },
-        }        
+        }
 
 
 @router.get("/api/attachments/{attachment_id}")
-def download_attachment(attachment_id: UUID):
+def download_attachment(
+    attachment_id: UUID,
+    current_user: User = Depends(get_current_user),
+):
     with Session(engine) as session:
-        attachment = session.get(MessageAttachment, str(attachment_id))
+        attachment = session.scalar(
+            select(MessageAttachment)
+            .join(ChatMessage, MessageAttachment.message_id == ChatMessage.id)
+            .join(Conversation, ChatMessage.conversation_id == Conversation.id)
+            .join(Project, Conversation.project_id == Project.id)
+            .where(
+                MessageAttachment.id == str(attachment_id),
+                Project.owner_id == current_user.id,
+            )
+        )
 
         if not attachment:
             raise HTTPException(status_code=404, detail="Attachment not found.")
@@ -267,8 +311,13 @@ def download_attachment(attachment_id: UUID):
             media_type="text/plain",
         )
 
+
 @router.post("/api/conversations/{conversation_id}/chat")
-def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
+def chat_with_requirements(
+    conversation_id: UUID,
+    data: MessageCreate,
+    current_user: User = Depends(get_current_user),
+):
     content = data.content.strip()
 
     if not content:
@@ -276,10 +325,9 @@ def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
 
     # Read the recent conversation history.
     with Session(engine) as session:
-        conversation = session.get(Conversation, str(conversation_id))
-
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+        conversation = get_owned_conversation(
+            session, conversation_id, current_user.id
+        )
 
         if conversation.feature != "requirements":
             raise HTTPException(
@@ -366,7 +414,10 @@ def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
             detail="Chat service is not configured or returned an empty reply.",
         )
     except APIError:
-        raise HTTPException(status_code=502, detail="Could not get a reply from Groq.")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not get a reply from Groq.",
+        )
 
     # Save the user message and assistant reply.
     with Session(engine) as session:
@@ -392,12 +443,9 @@ def chat_with_requirements(conversation_id: UUID, data: MessageCreate):
         session.commit()
 
         return {
-        "reply": reply,
-        "document_warnings": document_warnings,
-    }
-
-
-
+            "reply": reply,
+            "document_warnings": document_warnings,
+        }
 
 
 class QuestionGenerationRequest(BaseModel):
@@ -408,12 +456,12 @@ class QuestionGenerationRequest(BaseModel):
 def create_question_lists(
     conversation_id: UUID,
     data: QuestionGenerationRequest,
+    current_user: User = Depends(get_current_user),
 ):
     with Session(engine) as session:
-        conversation = session.get(Conversation, str(conversation_id))
-
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+        conversation = get_owned_conversation(
+            session, conversation_id, current_user.id
+        )
 
         if conversation.feature != "requirements":
             raise HTTPException(
