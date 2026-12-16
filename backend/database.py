@@ -17,7 +17,30 @@ database_url = URL.create(
     database=os.getenv("MYSQL_DATABASE", "managerpilot"),
 )
 
-engine = create_engine(database_url, pool_pre_ping=True)
+use_ssl = os.getenv("MYSQL_SSL", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+connect_args = {}
+if use_ssl:
+    connect_args = {
+        "ssl_verify_cert": True,
+        "ssl_verify_identity": True,
+        "ssl_ca": os.getenv(
+            "MYSQL_SSL_CA",
+            "/etc/ssl/certs/ca-certificates.crt",
+        ),
+    }
+
+engine = create_engine(
+    database_url,
+    pool_pre_ping=True,
+    pool_recycle=300,
+    connect_args=connect_args,
+)
 
 
 if __name__ == "__main__":
